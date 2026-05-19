@@ -1,0 +1,59 @@
+module matrix_4x3_scanner (
+    input  logic       clk,       // 50 MHz Sistem Saati
+    input  logic       rst_n,     // Reset
+    input  logic [3:0] row_in,    // GPIO'dan Gelen Satırlar (Active-Low)
+    output logic [2:0] col_out,   // GPIO'ya Giden Sütunlar (Active-Low)
+    output logic [11:0] keys_out  // Çözümlenmiş 12 Tuş Durumu (1 = Basılı)
+);
+
+    // 1. Saat Bölücü (Tarama frekansını ~100 kHz'e düşürmek için)
+    logic [8:0] scan_cnt;
+    logic       scan_tick;
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            scan_cnt <= 0;
+            scan_tick <= 0;
+        end else begin
+            if (scan_cnt == 9'd499) begin
+                scan_cnt <= 0;
+                scan_tick <= 1'b1;
+            end else begin
+                scan_cnt <= scan_cnt + 1'b1;
+                scan_tick <= 1'b0;
+            end
+        end
+    end
+
+    // 2. Tarama Durum Makinesi (FSM)
+    logic [1:0] state;
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            state    <= 2'd0;
+            col_out  <= 3'b111;
+            keys_out <= 12'b0;
+        end else if (scan_tick) begin
+            case (state)
+                2'd0: begin
+                    col_out <= 3'b110; // Sütun 0'ı (Sol Sütun) Low'a çek
+                    // Bir önceki adımda (Sütun 2) taranan satırları kaydet
+                    // row_in active-low olduğu için tersleyip (~) active-high yapıyoruz.
+                    keys_out[11:8] <= ~row_in; // 3, 6, 9, #
+                    state <= 2'd1;
+                end
+                2'd1: begin
+                    col_out <= 3'b101; // Sütun 1'i (Orta Sütun) Low'a çek
+                    keys_out[3:0]  <= ~row_in; // 1, 4, 7, *
+                    state <= 2'd2;
+                end
+                2'd2: begin
+                    col_out <= 3'b011; // Sütun 2'yi (Sağ Sütun) Low'a çek
+                    keys_out[7:4]  <= ~row_in; // 2, 5, 8, 0
+                    state <= 2'd0;
+                end
+                default: state <= 2'd0;
+            endcase
+        end
+    end
+endmodule

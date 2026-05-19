@@ -1,0 +1,89 @@
+module vga_driver (
+    input  logic       CLOCK_50,    // DE1-SoC 50 MHz Ana Saat
+    input  logic       reset,       // Reset butonu (Örn: KEY[0])
+    
+    // DE1-SoC VGA DAC Pinleri
+    output logic [7:0] VGA_R,       // 8-bit Kırmızı
+    output logic [7:0] VGA_G,       // 8-bit Yeşil
+    output logic [7:0] VGA_B,       // 8-bit Mavi
+    output logic       VGA_HS,      // Yatay Senkronizasyon (H-Sync)
+    output logic       VGA_VS,      // Dikey Senkronizasyon (V-Sync)
+    output logic       VGA_BLANK_N, // DAC Blanking (Aktif düşük)
+    output logic       VGA_SYNC_N,  // DAC Sync (Aktif düşük)
+    output logic       VGA_CLK      // DAC Piksel Saati
+);
+
+    // ---------------------------------------------------------
+    // 1. Saat Bölücü (50 MHz -> 25 MHz)
+    // ---------------------------------------------------------
+    logic clk_25M;
+    always_ff @(posedge CLOCK_50 or posedge reset) begin
+        if (reset) 
+            clk_25M <= 1'b0;
+        else       
+            clk_25M <= ~clk_25M; // Her vuruşta tersine dön (toggle)
+    end
+    
+    // VGA DAC entegresine kendi 25 MHz saatimizi gönderiyoruz
+    assign VGA_CLK = clk_25M;
+
+    // ---------------------------------------------------------
+    // 2. Yatay ve Dikey Sayaçlar (H_Count & V_Count)
+    // ---------------------------------------------------------
+    logic [9:0] h_count; // 0-799 arası sayacak
+    logic [9:0] v_count; // 0-524 arası sayacak
+
+    always_ff @(posedge clk_25M or posedge reset) begin
+        if (reset) begin
+            h_count <= 0;
+            v_count <= 0;
+        end else begin
+            if (h_count == 799) begin
+                h_count <= 0; // Satır bitti, başa dön
+                if (v_count == 524) 
+                    v_count <= 0; // Ekran bitti, en başa dön
+                else                
+                    v_count <= v_count + 1; // Bir alt satıra geç
+            end else begin
+                h_count <= h_count + 1; // Piksellerde sağa doğru ilerle
+            end
+        end
+    end
+
+    // ---------------------------------------------------------
+    // 3. Senkronizasyon (Sync) Sinyalleri
+    // ---------------------------------------------------------
+    // Endüstri Standardı 640x480 @ 60Hz Değerleri
+    // H_SYNC: 640 (Aktif) + 16 (Front Porch) = 656. Pulse genişliği = 96. (656'dan 751'e kadar)
+    assign VGA_HS = (h_count >= 656 && h_count <= 751) ? 1'b0 : 1'b1;
+    
+    // V_SYNC: 480 (Aktif) + 10 (Front Porch) = 490. Pulse genişliği = 2. (490'dan 491'e kadar)
+    assign VGA_VS = (v_count >= 490 && v_count <= 491) ? 1'b0 : 1'b1;
+
+    // ---------------------------------------------------------
+    // 4. Aktif Video Alanı ve Blanking Kontrolü
+    // ---------------------------------------------------------
+    logic video_on;
+    assign video_on = (h_count < 640 && v_count < 480);
+    
+    // DE1-SoC'taki ADV7123 DAC entegresi için zorunlu sinyaller
+    assign VGA_BLANK_N = video_on; // Aktif alanda değilsek ekranı karartır
+    assign VGA_SYNC_N  = 1'b0;     // DE1-SoC donanım kılavuzuna göre 0'da sabitlenir
+
+    // ---------------------------------------------------------
+    // 5. Görüntü (Renk) Üretimi - Kırmızı Ekran Testi
+    // ---------------------------------------------------------
+    always_ff @(posedge clk_25M) begin
+        if (video_on) begin
+            VGA_R <= 8'hFF; // Kırmızı pini tamamen aç (11111111)
+            VGA_G <= 8'h00; // Yeşil kapalı
+            VGA_B <= 8'h00; // Mavi kapalı
+        end else begin
+            // Blanking alanında renk gönderilmez, monitörün kafası karışır
+            VGA_R <= 8'h00;
+            VGA_G <= 8'h00;
+            VGA_B <= 8'h00;
+        end
+    end
+
+endmodule

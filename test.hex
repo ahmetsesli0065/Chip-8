@@ -1,0 +1,4 @@
+60 05  // V0 = 5 (Timer'a yüklenecek değer)
+F0 15  // delay_timer = V0
+F0 07  // V1 = delay_timer (Timer'ı geri oku)
+12 04  // 0x204 adresine zıpla (Sonsuz döngü)

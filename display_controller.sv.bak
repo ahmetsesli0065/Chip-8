@@ -1,0 +1,167 @@
+module display_controller (
+    input  logic        clk,
+    input  logic        rst_n,
+
+    // ── CPU Arayüzü ────────────────────────────────────────────
+    input  logic        draw_en,       // DXYN komutu — çizim başlat
+    input  logic [5:0]  draw_x,        // Vx (0-63)
+    input  logic [4:0]  draw_y,        // Vy (0-31)
+    input  logic [3:0]  draw_n,        // Kaç satır çizilecek (1-16)
+    input  logic [11:0] sprite_addr,   // I register — sprite RAM adresi
+    output logic        vf_collision,  // 1→0 piksel oldu mu (VF flag)
+    output logic        draw_done,     // Çizim bitti, CPU devam edebilir	
+    input  logic        cls_en,        // 00E0 CLS — ekranı temizle
+
+    // ── RAM Arayüzü (sprite okuma) ─────────────────────────────
+    output logic [11:0] sprite_mem_addr,
+    input  logic [7:0]  sprite_mem_data,
+
+    // ── VGA Arayüzü ────────────────────────────────────────────
+    input  logic [5:0]  vga_x,         // VGA'nın şu an işlediği x (0-63)
+    input  logic [4:0]  vga_y,         // VGA'nın şu an işlediği y (0-31)
+    output logic        pixel_data     // O pikselin değeri (0=siyah, 1=beyaz)
+);
+
+    // ── VRAM: 64×32 = 2048 piksel, her piksel 1 bit ────────────
+    // Düz dizi: adres = y*64 + x = {y[4:0], x[5:0]}
+    logic vram [0:2047];
+
+    // ── FSM ────────────────────────────────────────────────────
+    typedef enum logic [2:0] {
+        IDLE,
+        CLS_STATE,
+        DRAW_FETCH,
+        DRAW_PIXEL,
+        DRAW_DONE_ST
+    } state_t;
+
+    state_t state;
+
+    // ── İç sayaçlar ve kayıtçılar ──────────────────────────────
+    logic [10:0] cls_count;
+    logic [3:0]  row_count;
+    logic [2:0]  bit_count;
+    logic [7:0]  sprite_byte;
+    logic [5:0]  base_x;
+    logic [4:0]  base_y;
+    logic [3:0]  n_rows;
+    logic [11:0] spr_addr;
+    logic        collision_flag;
+
+    // ── Combinational hesaplamalar — automatic yerine wire ──────
+    // Her cycle otomatik güncellenir, Quartus uyumlu
+    logic [5:0]  px;          // şu an işlenen pikselin X'i
+    logic [4:0]  py;          // şu an işlenen pikselin Y'si
+    logic [10:0] vram_addr;   // VRAM'deki adres
+    logic        spr_bit;     // sprite byte'ının şu anki biti
+
+    assign px        = (base_x + {3'b0, bit_count}) % 64;
+    assign py        = base_y + row_count;
+    assign vram_addr = {py, px};                    // py*64 + px
+    assign spr_bit   = sprite_byte[7 - bit_count];  // MSB'den başla
+
+    // ── VGA piksel okuma (combinational) ───────────────────────
+    assign pixel_data = vram[{vga_y, vga_x}];
+
+    // ── Ana FSM ────────────────────────────────────────────────
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            state           <= IDLE;
+            cls_count       <= 11'd0;
+            row_count       <= 4'd0;
+            bit_count       <= 3'd0;
+            vf_collision    <= 1'b0;
+            draw_done       <= 1'b0;
+            collision_flag  <= 1'b0;
+            sprite_mem_addr <= 12'h0;
+            base_x          <= 6'd0;
+            base_y          <= 5'd0;
+            n_rows          <= 4'd0;
+            spr_addr        <= 12'h0;
+            sprite_byte     <= 8'h0;
+            for (int i = 0; i < 2048; i++) vram[i] <= 1'b0;
+        end else begin
+            case (state)
+
+                // ── IDLE ─────────────────────────────────────────
+                IDLE: begin
+                    draw_done    <= 1'b0;
+                    vf_collision <= 1'b0;
+
+                    if (cls_en) begin
+                        cls_count <= 11'd0;
+                        state     <= CLS_STATE;
+                    end else if (draw_en) begin
+                        base_x         <= draw_x % 64;
+                        base_y         <= draw_y % 32;
+                        n_rows         <= draw_n;
+                        spr_addr       <= sprite_addr;
+                        row_count      <= 4'd0;
+                        collision_flag <= 1'b0;
+                        // İlk sprite byte adresini RAM'e ver
+                        sprite_mem_addr <= sprite_addr;
+                        state           <= DRAW_FETCH;
+                    end
+                end
+
+                // ── CLS: Her cycle bir piksel sıfırla ────────────
+                CLS_STATE: begin
+                    vram[cls_count] <= 1'b0;
+                    if (cls_count == 11'd2047) begin
+                        draw_done <= 1'b1;
+                        state     <= IDLE;
+                    end else begin
+                        cls_count <= cls_count + 1;
+                    end
+                end
+
+                // ── DRAW_FETCH: RAM'den sprite byte'ı al ─────────
+                // Adres bir önceki cycle'da verildi, bu cycle veri hazır
+                DRAW_FETCH: begin
+                    sprite_byte <= sprite_mem_data;
+                    bit_count   <= 3'd0;
+                    state       <= DRAW_PIXEL;
+                end
+
+                // ── DRAW_PIXEL: Bit bit VRAM'e XOR'la ────────────
+                // px, py, vram_addr, spr_bit wire'ları
+                // bit_count ve row_count'a göre otomatik güncelleniyor
+                DRAW_PIXEL: begin
+                    if (py < 32) begin
+                        // Collision: VRAM'de 1 var, sprite de 1 ise
+                        if (vram[vram_addr] & spr_bit)
+                            collision_flag <= 1'b1;
+                        // XOR ile yaz
+                        vram[vram_addr] <= vram[vram_addr] ^ spr_bit;
+                    end
+
+                    if (bit_count == 3'd7) begin
+                        // Bu satırın byte'ı bitti
+                        if (row_count == n_rows - 1) begin
+                            // Tüm satırlar bitti
+                            state <= DRAW_DONE_ST;
+                        end else begin
+                            // Sonraki satırın byte'ını fetch et
+                            row_count       <= row_count + 1;
+                            sprite_mem_addr <= spr_addr + {8'b0, row_count} + 12'd1;
+                            state           <= DRAW_FETCH;
+                        end
+                    end else begin
+                        bit_count <= bit_count + 1;
+                    end
+                end
+
+                // ── DRAW_DONE: CPU'ya collision sonucunu bildir ───
+                DRAW_DONE_ST: begin
+                    vf_collision <= collision_flag;
+                    draw_done    <= 1'b1;
+                    state        <= IDLE;
+                end
+
+                default: state <= IDLE;
+
+            endcase
+        end
+    end
+
+endmodule

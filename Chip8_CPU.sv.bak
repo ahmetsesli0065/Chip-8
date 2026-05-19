@@ -1,0 +1,507 @@
+module chip8_cpu (
+    input  logic        clk,
+    input  logic        rst_n,
+    input  logic [15:0] key_pressed,
+
+    // Bellek Arayüzü
+    output logic [11:0] mem_addr,
+    input  logic [7:0]  mem_data_in,
+    output logic        mem_rd_en,
+    output logic [7:0]  write_data,
+    output logic        write_en,
+
+    // Diğer
+    output logic        buzzer_on,
+    
+	 
+);
+
+    // ── İç Kayıtçılar ──────────────────────────────────────────
+    logic [11:0] stack [0:15];
+    logic [3:0]  sp;
+
+    logic [15:0] opcode;
+    logic [15:0] current_opcode;
+    logic [11:0] PC;
+    logic [7:0]  V [0:15];
+    logic [11:0] I;
+
+    // Timer sinyalleri
+    logic [7:0] delay_from_timer;
+    logic [7:0] sound_from_timer;
+    logic       load_delay_sig;
+    logic       load_sound_sig;
+    logic       tick_60hz_internal;
+
+    // BCD yardımcı
+    logic [11:0] bcd_save;
+    logic [7:0]  temp_v;
+    logic [11:0] bcd;
+    logic [8:0]  sum;
+	 
+	 // FX55 / FX65 sayaçları
+    // store_max: Vx'in indeksi — kaçıncı register'a kadar işlem yapılacak
+    // store_count: şu an işlenen register indeksi
+    logic [3:0] store_max;
+    logic [3:0] store_count;
+
+    // ── FIX 1: full_opcode wire — non-blocking gecikme sorunu çözümü ──
+    // DECODE_EXECUTE'a girildiğinde:
+    //   opcode[15:8] = bir önceki cycle'da kaydedilmiş 1. byte (hazır)
+    //   mem_data_in  = şu an RAM'den gelen 2. byte (hazır)
+    // Wire ile anlık birleştiriyoruz — register gecikmesi yok.
+    logic [15:0] full_opcode;
+    assign full_opcode = {opcode[15:8], mem_data_in};
+	 
+	 logic [7:0] lfsr_data_internal;
+    logic       tick_60hz_internal;
+	 
+	 lfsr_rng u_lfsr (
+		 .clk       (clk),
+		 .rst_n     (rst_n),
+		 .lfsr_data (lfsr_data_internal)
+    );
+
+	 prescaler_60hz u_prescaler (
+		 .clk      (clk),
+		 .rst_n    (rst_n),
+		 .tick_60hz(tick_60hz_internal)
+    );
+
+    // ── Timer Alt Modülü ───────────────────────────────────────
+    timer_unit u_timer (
+        .clk        (clk),
+        .rst_n      (rst_n),
+        .tick_60hz  (tick_60hz_internal),
+        .load_delay (load_delay_sig),
+        .load_sound (load_sound_sig),
+        .data_in    (V[full_opcode[11:8]]),
+        .delay_out  (delay_from_timer),
+        .sound_out  (sound_from_timer),
+        .buzzer_on  (buzzer_on)
+    );
+
+    // ── FSM Durumları ──────────────────────────────────────────
+    typedef enum logic [3:0] {
+        IDLE,
+        FETCH_1,
+        FETCH_2,
+        DECODE_EXECUTE,
+        BCD_WRITE_1,
+        BCD_WRITE_2,
+        BCD_WRITE_3,
+		  FX55_WRITE,     // Her cycle bir V register'ı RAM'e yazar
+        FX65_READ_ADDR, // RAM adresini ver, okuma başlat
+        FX65_READ_DATA
+    } state_t;
+
+    state_t state;
+
+    // ── Ana FSM ────────────────────────────────────────────────
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            PC             <= 12'h200;
+            sp             <= 4'h0;
+            I              <= 12'h0;
+            state          <= IDLE;
+            write_en       <= 1'b0;
+            mem_rd_en      <= 1'b0;
+            load_delay_sig <= 1'b0;
+            load_sound_sig <= 1'b0;
+            current_opcode <= 16'h0;
+				store_count    <= 4'h0;
+            store_max      <= 4'h0;
+            for (int k = 0; k < 16; k++) V[k] <= 8'h0;
+        end else begin
+            case (state)
+
+                // ── IDLE ────────────────────────────────────────
+                IDLE: begin
+                    state <= FETCH_1;
+                end
+
+                // ── FETCH_1: 1. byte adresini RAM'e ver ─────────
+                FETCH_1: begin
+                    mem_addr <= PC;
+                    write_en <= 1'b0;
+                    state    <= FETCH_2;
+                end
+
+                // ── FETCH_2: 2. byte adresini ver, 1. byte'ı kaydet
+                FETCH_2: begin
+                    opcode[15:8] <= mem_data_in;
+                    mem_addr     <= PC + 1;
+                    state        <= DECODE_EXECUTE;
+                end
+
+                // ── DECODE & EXECUTE ────────────────────────────
+                // full_opcode wire'ı sayesinde tüm decode işlemleri
+                // gecikme olmadan bu cycle'da doğru yapılır.
+                DECODE_EXECUTE: begin
+                    current_opcode <= full_opcode; // ileriki cycle için kaydet
+
+                    load_delay_sig <= 1'b0;
+                    load_sound_sig <= 1'b0;
+                    mem_rd_en      <= 1'b0;
+                    write_en       <= 1'b0;
+
+                    case (full_opcode[15:12])
+
+                        // ── 0x00E0 CLS / 0x00EE RET ─────────────
+                        4'h0: begin
+                            case (full_opcode[7:0])
+                                8'hE0: begin  // CLS
+                                    PC    <= PC + 2;
+                                    state <= FETCH_1;
+                                end
+                                8'hEE: begin  // RET
+                                    sp    <= sp - 1;
+                                    PC    <= stack[sp - 1];
+                                    state <= FETCH_1;
+                                end
+                                default: begin
+                                    PC    <= PC + 2;
+                                    state <= FETCH_1;
+                                end
+                            endcase
+                        end
+
+                        // ── 1NNN JP addr ─────────────────────────
+                        4'h1: begin
+                            PC    <= full_opcode[11:0];
+                            state <= FETCH_1;
+                        end
+
+                        // ── 2NNN CALL addr ───────────────────────
+                        4'h2: begin
+                            stack[sp] <= PC + 2;
+                            sp        <= sp + 1;
+                            PC        <= full_opcode[11:0];
+                            state     <= FETCH_1;
+                        end
+
+                        // ── 3XNN SE Vx, NN ──────────────────────
+                        4'h3: begin
+                            if (V[full_opcode[11:8]] == full_opcode[7:0])
+                                PC <= PC + 4;
+                            else
+                                PC <= PC + 2;
+                            state <= FETCH_1;
+                        end
+
+                        // ── 4XNN SNE Vx, NN ─────────────────────
+                        4'h4: begin
+                            if (V[full_opcode[11:8]] != full_opcode[7:0])
+                                PC <= PC + 4;
+                            else
+                                PC <= PC + 2;
+                            state <= FETCH_1;
+                        end
+
+                        // ── 5XY0 SE Vx, Vy ──────────────────────
+                        4'h5: begin
+                            if (V[full_opcode[11:8]] == V[full_opcode[7:4]])
+                                PC <= PC + 4;
+                            else
+                                PC <= PC + 2;
+                            state <= FETCH_1;
+                        end
+
+                        // ── 6XNN LD Vx, NN ──────────────────────
+                        4'h6: begin
+                            V[full_opcode[11:8]] <= full_opcode[7:0];
+                            PC    <= PC + 2;
+                            state <= FETCH_1;
+                        end
+
+                        // ── 7XNN ADD Vx, NN (carry yok) ─────────
+                        4'h7: begin
+                            V[full_opcode[11:8]] <= V[full_opcode[11:8]] + full_opcode[7:0];
+                            PC    <= PC + 2;
+                            state <= FETCH_1;
+                        end
+
+                        // ── 8XY_ Aritmetik / Mantık ─────────────
+                        4'h8: begin
+                            case (full_opcode[3:0])
+                                4'h0: begin // LD Vx, Vy
+                                    V[full_opcode[11:8]] <= V[full_opcode[7:4]];
+                                    PC <= PC + 2; state <= FETCH_1;
+                                end
+                                4'h1: begin // OR
+                                    V[full_opcode[11:8]] <= V[full_opcode[11:8]] | V[full_opcode[7:4]];
+                                    PC <= PC + 2; state <= FETCH_1;
+                                end
+                                4'h2: begin // AND
+                                    V[full_opcode[11:8]] <= V[full_opcode[11:8]] & V[full_opcode[7:4]];
+                                    PC <= PC + 2; state <= FETCH_1;
+                                end
+                                4'h3: begin // XOR
+                                    V[full_opcode[11:8]] <= V[full_opcode[11:8]] ^ V[full_opcode[7:4]];
+                                    PC <= PC + 2; state <= FETCH_1;
+                                end
+                                4'h4: begin // ADD (carry)
+                                    sum = {1'b0, V[full_opcode[11:8]]} + {1'b0, V[full_opcode[7:4]]};
+                                    V[full_opcode[11:8]] <= sum[7:0];
+                                    V[4'hF] <= {7'b0, sum[8]};
+                                    PC <= PC + 2; state <= FETCH_1;
+                                end
+                                4'h5: begin // SUB Vx-Vy
+                                    V[4'hF] <= (V[full_opcode[11:8]] >= V[full_opcode[7:4]]) ? 8'h01 : 8'h00;
+                                    V[full_opcode[11:8]] <= V[full_opcode[11:8]] - V[full_opcode[7:4]];
+                                    PC <= PC + 2; state <= FETCH_1;
+                                end
+                                4'h6: begin // SHR
+                                    V[4'hF] <= {7'b0, V[full_opcode[11:8]][0]};
+                                    V[full_opcode[11:8]] <= V[full_opcode[11:8]] >> 1;
+                                    PC <= PC + 2; state <= FETCH_1;
+                                end
+                                4'h7: begin // SUBN Vy-Vx
+                                    V[4'hF] <= (V[full_opcode[7:4]] >= V[full_opcode[11:8]]) ? 8'h01 : 8'h00;
+                                    V[full_opcode[11:8]] <= V[full_opcode[7:4]] - V[full_opcode[11:8]];
+                                    PC <= PC + 2; state <= FETCH_1;
+                                end
+                                4'hE: begin // SHL
+                                    V[4'hF] <= {7'b0, V[full_opcode[11:8]][7]};
+                                    V[full_opcode[11:8]] <= V[full_opcode[11:8]] << 1;
+                                    PC <= PC + 2; state <= FETCH_1;
+                                end
+                                default: begin
+                                    PC <= PC + 2; state <= FETCH_1;
+                                end
+                            endcase
+                        end
+
+                        // ── 9XY0 SNE Vx, Vy ─────────────────────
+                        4'h9: begin
+                            if (V[full_opcode[11:8]] != V[full_opcode[7:4]])
+                                PC <= PC + 4;
+                            else
+                                PC <= PC + 2;
+                            state <= FETCH_1;
+                        end
+
+                        // ── ANNN LD I, addr ──────────────────────
+                        4'hA: begin
+                            I     <= full_opcode[11:0];
+                            PC    <= PC + 2;
+                            state <= FETCH_1;
+                        end
+
+                        // ── BNNN JP V0+addr ──────────────────────
+                        4'hB: begin
+                            PC    <= {4'b0, V[0]} + full_opcode[11:0];
+                            state <= FETCH_1;
+                        end
+
+                        // ── CXNN RND Vx, NN ─────────────────────
+                        // FIX 2: lfst_data → lfsr_data yazım hatası düzeltildi
+                        4'hC: begin
+                            V[full_opcode[11:8]] <= lfsr_data_internal & full_opcode[7:0];
+                            PC    <= PC + 2;
+                            state <= FETCH_1;
+                        end
+
+                        // ── DXYN DRW — display modülü yapacak ───
+                        4'hD: begin
+                            PC    <= PC + 2;
+                            state <= FETCH_1;
+                        end
+
+                        // ── EX9E / EXA1 Tuş kontrolü ────────────
+                        4'hE: begin
+                            case (full_opcode[7:0])
+                                8'h9E: begin // SKP Vx
+                                    if (key_pressed[V[full_opcode[11:8]][3:0]])
+                                        PC <= PC + 4;
+                                    else
+                                        PC <= PC + 2;
+                                    state <= FETCH_1;
+                                end
+                                8'hA1: begin // SKNP Vx
+                                    if (!key_pressed[V[full_opcode[11:8]][3:0]])
+                                        PC <= PC + 4;
+                                    else
+                                        PC <= PC + 2;
+                                    state <= FETCH_1;
+                                end
+                                default: begin
+                                    PC <= PC + 2; state <= FETCH_1;
+                                end
+                            endcase
+                        end
+
+                        // ── FX__ Çeşitli ─────────────────────────
+                        4'hF: begin
+                            case (full_opcode[7:0])
+                                8'h07: begin // LD Vx, DT
+                                    V[full_opcode[11:8]] <= delay_from_timer;
+                                    PC    <= PC + 2;
+                                    state <= FETCH_1;
+                                end
+
+                                8'h0A: begin // LD Vx, K — tuşa basılana kadar bekle
+                                    if (|key_pressed) begin
+                                        V[full_opcode[11:8]] <=
+                                            key_pressed[0]  ? 8'h0 :
+                                            key_pressed[1]  ? 8'h1 :
+                                            key_pressed[2]  ? 8'h2 :
+                                            key_pressed[3]  ? 8'h3 :
+                                            key_pressed[4]  ? 8'h4 :
+                                            key_pressed[5]  ? 8'h5 :
+                                            key_pressed[6]  ? 8'h6 :
+                                            key_pressed[7]  ? 8'h7 :
+                                            key_pressed[8]  ? 8'h8 :
+                                            key_pressed[9]  ? 8'h9 :
+                                            key_pressed[10] ? 8'hA :
+                                            key_pressed[11] ? 8'hB :
+                                            key_pressed[12] ? 8'hC :
+                                            key_pressed[13] ? 8'hD :
+                                            key_pressed[14] ? 8'hE :
+                                                              8'hF;
+                                        PC    <= PC + 2;
+                                        state <= FETCH_1;
+                                    end
+                                    // Tuş yoksa state değişmez, CPU bekler
+                                end
+
+                                8'h15: begin // LD DT, Vx
+                                    load_delay_sig <= 1'b1;
+                                    PC    <= PC + 2;
+                                    state <= FETCH_1;
+                                end
+
+                                8'h18: begin // LD ST, Vx
+                                    load_sound_sig <= 1'b1;
+                                    PC    <= PC + 2;
+                                    state <= FETCH_1;
+                                end
+
+                                8'h1E: begin // ADD I, Vx
+                                    I     <= I + {4'b0, V[full_opcode[11:8]]};
+                                    PC    <= PC + 2;
+                                    state <= FETCH_1;
+                                end
+
+                                8'h29: begin // LD F, Vx — font adresi
+                                    I     <= {4'b0, V[full_opcode[11:8]][3:0]} * 12'd5;
+                                    PC    <= PC + 2;
+                                    state <= FETCH_1;
+                                end
+
+                                8'h33: begin // BCD dönüşümü
+                                    // FIX 3: bcd_save ve state atamaları
+                                    // for döngüsünün DIŞINA çıkarıldı
+                                    temp_v = V[full_opcode[11:8]];
+                                    bcd    = 12'd0;
+                                    for (int i = 0; i < 8; i++) begin
+                                        if (bcd[3:0]  >= 5) bcd[3:0]  = bcd[3:0]  + 3;
+                                        if (bcd[7:4]  >= 5) bcd[7:4]  = bcd[7:4]  + 3;
+                                        if (bcd[11:8] >= 5) bcd[11:8] = bcd[11:8] + 3;
+                                        bcd    = {bcd[10:0], temp_v[7]};
+                                        temp_v = {temp_v[6:0], 1'b0};
+                                    end
+                                    bcd_save <= bcd;       // döngü dışında
+                                    state    <= BCD_WRITE_1; // döngü dışında
+                                end
+
+                                8'h55: begin
+                                    store_max   <= full_opcode[11:8]; // Vx indeksi
+                                    store_count <= 4'h0;
+                                    state       <= FX55_WRITE;
+                                    // PC ilerlemesi FX55_WRITE'ın son adımında
+                                end
+
+                                8'h65: begin
+                                    store_max   <= full_opcode[11:8]; // Vx indeksi
+                                    store_count <= 4'h0;
+                                    state       <= FX65_READ_ADDR;
+                                    // PC ilerlemesi FX65_READ_DATA'nın son adımında
+                                end
+
+                                default: begin
+                                    PC    <= PC + 2;
+                                    state <= FETCH_1;
+                                end
+                            endcase
+                        end
+
+                        default: begin
+                            PC    <= PC + 2;
+                            state <= FETCH_1;
+                        end
+                    endcase
+                end // DECODE_EXECUTE
+
+                // ── BCD_WRITE_* ────────────────────────────────
+                BCD_WRITE_1: begin
+                    mem_addr   <= I;
+                    write_data <= bcd_save[11:8]; // yüzler
+                    write_en   <= 1'b1;
+                    state      <= BCD_WRITE_2;
+                end
+
+                BCD_WRITE_2: begin
+                    mem_addr   <= I + 12'd1;
+                    write_data <= bcd_save[7:4];  // onlar
+                    write_en   <= 1'b1;
+                    state      <= BCD_WRITE_3;
+                end
+
+                BCD_WRITE_3: begin
+                    mem_addr   <= I + 12'd2;
+                    write_data <= bcd_save[3:0];  // birler
+                    write_en   <= 1'b1;
+                    PC         <= PC + 2;
+                    state      <= FETCH_1;
+                end
+					 
+					 FX55_WRITE: begin
+                    mem_addr   <= I + {8'b0, store_count};
+                    write_data <= V[store_count];
+                    write_en   <= 1'b1;
+ 
+                    if (store_count == store_max) begin
+                        // Son register yazıldı, bitir
+                        write_en    <= 1'b1; // bu cycle hâlâ yaz
+                        PC          <= PC + 2;
+                        state       <= FETCH_1;
+                    end else begin
+                        store_count <= store_count + 1;
+                    end
+                end
+					 
+					 // ── FX65_READ_ADDR ─────────────────────────────
+                // RAM adresini ver, bir cycle bekle (RAM latency)
+                FX65_READ_ADDR: begin
+                    mem_addr  <= I + {8'b0, store_count};
+                    mem_rd_en <= 1'b1;
+                    write_en  <= 1'b0;
+                    state     <= FX65_READ_DATA;
+                end
+					 
+					  FX65_READ_DATA: begin
+                    V[store_count] <= mem_data_in;
+ 
+                    if (store_count == store_max) begin
+                        // Son register okundu, bitir
+                        mem_rd_en   <= 1'b0;
+                        PC          <= PC + 2;
+                        state       <= FETCH_1;
+                    end else begin
+                        // Bir sonraki register için adres ver
+                        store_count <= store_count + 1;
+                        mem_addr    <= I + {8'b0, store_count} + 12'd1;
+                        mem_rd_en   <= 1'b1;
+                        // state FX65_READ_DATA'da kalır
+                    end
+                end
+					 
+
+                default: state <= IDLE;
+
+            endcase
+        end
+    end
+
+endmodule

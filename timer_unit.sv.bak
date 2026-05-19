@@ -1,0 +1,41 @@
+module timer_unit (
+    input  logic       clk,           // Sistem saati (50MHz)
+    input  logic       rst_n,         // Reset (Aktif düşük)
+    input  logic       tick_60hz,     // Diğer modülde ürettiğin 60Hz sinyali
+    
+    // CPU Arayüzü
+    input  logic       load_delay,    // FX15 komutu sinyali
+    input  logic       load_sound,    // FX18 komutu sinyali
+    input  logic [7:0] data_in,       // VX'ten gelecek olan veri
+    
+    output logic [7:0] delay_out,     // FX07 için CPU'ya giden değer
+    output logic [7:0] sound_out,     // Ses kontrolü için giden değer
+    output logic       buzzer_on      // Ses modülüne giden tetikleyici
+);
+    // Kayıtçı tanımları
+    logic [7:0] delay_reg, sound_reg;
+	 always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+        delay_reg <= 8'h0;
+        sound_reg <= 8'h0;
+    end 
+	 else begin
+        // Delay Timer Mantığı
+        if (load_delay) 
+            delay_reg <= data_in;
+        else if (tick_60hz && delay_reg > 0) 
+            delay_reg <= delay_reg - 1;
+
+        // Sound Timer Mantığı
+        if (load_sound) 
+            sound_reg <= data_in;
+        else if (tick_60hz && sound_reg > 0) 
+            sound_reg <= sound_reg - 1;
+    end
+end
+    // Çıkış atamaları
+    assign delay_out = delay_reg;
+    assign sound_out = sound_reg;
+    assign buzzer_on = (sound_reg > 0);
+
+endmodule
